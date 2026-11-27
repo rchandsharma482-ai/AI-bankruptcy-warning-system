@@ -1,0 +1,9 @@
+streamlit
+numpy
+plotly
+scikit-learn
+openpyxl
+groq
+python-docx
+pdfplumber
+xlrd

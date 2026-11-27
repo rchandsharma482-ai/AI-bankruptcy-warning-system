@@ -1,0 +1,27 @@
+AI Bankruptcy Early Warning System - focused code update
+
+Files in this package:
+- app.py
+- ai_assistant.py
+
+What changed:
+1. Replaced the two separate uploaders with one sidebar uploader.
+2. The same uploader accepts CSV, XLSX, XLS, PDF, DOCX, TXT, JSON and XML.
+3. CSV/Excel data is parsed directly; document reports are read and sent to AI extraction when you click the extraction button.
+4. The same uploaded report text is passed into the AI Financial Assistant context.
+5. AI extraction parsing now handles empty responses and JSON wrapped in Markdown more safely, and limits extraction input to reduce token usage.
+6. Existing dashboard layout and financial-analysis modules are otherwise retained.
+
+Installation:
+1. Close Streamlit (Ctrl+C in terminal).
+2. Make a backup copy of your current app.py and ai_assistant.py.
+3. Replace ONLY those two files with the files in this package.
+4. Do NOT replace or delete .env, financial_analysis.py, risk_engine.py, recommendations.py,
+   altman_model.py, sample_data/, model files, or the .venv folder.
+5. Run the same Streamlit command you currently use.
+
+Important:
+- Python syntax compilation passed for both files.
+- Live Groq API extraction has NOT been tested from this environment.
+- This does not guarantee that every real-world annual report will extract correctly.
+- Missing financial figures are not fabricated; incomplete records are rejected by validation.

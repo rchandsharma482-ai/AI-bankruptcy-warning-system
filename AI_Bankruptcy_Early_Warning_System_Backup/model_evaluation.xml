@@ -1,0 +1,39 @@
+<?xml version='1.0' encoding='utf-8'?>
+<model_evaluation>
+  <selected_model>HistGradientBoosting</selected_model>
+  <prediction_horizon_years>1</prediction_horizon_years>
+  <decision_threshold>0.09000000000000001</decision_threshold>
+  <calibration_status>Sigmoid calibration fitted on training data</calibration_status>
+  <metrics>
+    <metric name="selected_model">HistGradientBoosting</metric>
+    <metric name="calibration">Sigmoid calibration fitted on training data</metric>
+    <metric name="threshold_objective">f2</metric>
+    <metric name="decision_threshold">0.09000000000000001</metric>
+    <metric name="accuracy">0.9306530153577226</metric>
+    <metric name="balanced_accuracy">0.7344104538185492</metric>
+    <metric name="precision">0.167903852951573</metric>
+    <metric name="recall">0.5289532293986637</metric>
+    <metric name="f1_score">0.2548966997585189</metric>
+    <metric name="f2_score">0.3698800809842704</metric>
+    <metric name="roc_auc">0.8836560191745998</metric>
+    <metric name="pr_auc_average_precision">0.20679578572411586</metric>
+    <metric name="brier_score">0.01956702292958591</metric>
+    <metric name="test_rows">40045</metric>
+    <metric name="test_positive_cases">898</metric>
+    <metric name="test_positive_rate">0.02242477213135223</metric>
+    <metric name="true_negatives">36793</metric>
+    <metric name="false_positives">2354</metric>
+    <metric name="false_negatives">423</metric>
+    <metric name="true_positives">475</metric>
+  </metrics>
+  <confusion_matrix>
+    <row>
+      <value>36793</value>
+      <value>2354</value>
+    </row>
+    <row>
+      <value>423</value>
+      <value>475</value>
+    </row>
+  </confusion_matrix>
+</model_evaluation>

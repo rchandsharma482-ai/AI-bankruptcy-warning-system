@@ -1,0 +1,41 @@
+{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}\f0\fs22
+\b AI Bankruptcy Early Warning — Model Evaluation\b0\par
+\par
+Selected model: HistGradientBoosting\par
+Prediction horizon: 1 year\par
+Decision threshold: 0.0900\par
+Calibration: Sigmoid calibration fitted on training data\par
+\par\b Held-out test metrics\b0\par
+selected_model: HistGradientBoosting\par
+calibration: Sigmoid calibration fitted on training data\par
+threshold_objective: f2\par
+decision_threshold: 0.09000000000000001\par
+accuracy: 0.9306530153577226\par
+balanced_accuracy: 0.7344104538185492\par
+precision: 0.167903852951573\par
+recall: 0.5289532293986637\par
+f1_score: 0.2548966997585189\par
+f2_score: 0.3698800809842704\par
+roc_auc: 0.8836560191745998\par
+pr_auc_average_precision: 0.20679578572411586\par
+brier_score: 0.01956702292958591\par
+test_rows: 40045\par
+test_positive_cases: 898\par
+test_positive_rate: 0.02242477213135223\par
+true_negatives: 36793\par
+false_positives: 2354\par
+false_negatives: 423\par
+true_positives: 475\par
+\par\b Confusion matrix [ [TN, FP], [FN, TP] ]\b0\par
+[[36793, 2354], [423, 475]]\par
+\par\b Feature importance\b0\par
+Total_liabilities/total_assets: 0.168234 +/- 0.002219\par
+Net_profit/total_assets: 0.061961 +/- 0.003673\par
+EBIT/total_assets: 0.022994 +/- 0.001616\par
+EBIT/financial_costs: 0.010201 +/- 0.001357\par
+Net_profit/total_operating_revenue: 0.003103 +/- 0.001596\par
+Working_capital/total_assets: 0.001597 +/- 0.001088\par
+Current_assets/short_term_liabilities: 0.000435 +/- 0.000642\par
+\par\b Limitations\b0\par
+One grouped holdout split; not time-forward external validation. Threshold is not universal. Verify financial_costs versus Interest_Expense mapping. Educational/research screening only.
+}

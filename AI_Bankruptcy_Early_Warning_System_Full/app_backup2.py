@@ -1,0 +1,560 @@
+import csv
+import io
+import html
+import json
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+import streamlit as st
+import plotly.graph_objects as go
+from openpyxl import load_workbook
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+import joblib
+
+from financial_analysis import add_financial_metrics, get_latest_interpretations
+from risk_engine import assess_all_years, risk_band
+from recommendations import build_recommendations
+from altman_model import calculate_altman_z_score
+
+def show_html_table(rows):
+    if not rows:
+        st.info("No data available.")
+        return
+
+    headers = list(rows[0].keys())
+
+    table = "| " + " | ".join(headers) + " |\n"
+    table += "| " + " | ".join(["---"] * len(headers)) + " |\n"
+
+    for row in rows:
+        values = [str(row.get(header, "")) for header in headers]
+        table += "| " + " | ".join(values) + " |\n"
+
+    st.markdown(table)
+    
+APP_DIR = Path(__file__).resolve().parent
+SAMPLE_CSV = APP_DIR / "sample_data" / "sample_company_financials.csv"
+BANKRUPTCY_MODEL_FILE = APP_DIR / "bankruptcy_model.joblib"
+
+
+def predict_next_year_bankruptcy(latest_record):
+    """Run the saved one-year model using the same named features used in training."""
+    if not BANKRUPTCY_MODEL_FILE.exists():
+        return None, "Trained model file not found: bankruptcy_model.joblib"
+
+    try:
+        saved = joblib.load(BANKRUPTCY_MODEL_FILE)
+        model = saved["model"]
+        trained_features = saved["features"]
+
+        # These calculations must match the feature definitions used in train_model.py.
+        total_assets = float(latest_record["Total_Assets"])
+        revenue = float(latest_record["Revenue"])
+        current_assets = float(latest_record["Current_Assets"])
+        current_liabilities = float(latest_record["Current_Liabilities"])
+        total_liabilities = float(latest_record["Total_Liabilities"])
+        net_income = float(latest_record["Net_Income"])
+        ebit = float(latest_record["EBIT"])
+        interest_expense = float(latest_record["Interest_Expense"])
+
+        if total_assets <= 0 or revenue <= 0 or current_liabilities <= 0:
+            return None, "Cannot calculate model features: assets, revenue and current liabilities must be positive."
+        if interest_expense == 0:
+            return None, "Cannot calculate EBIT / financial costs because Interest_Expense is zero."
+
+        feature_values = {
+            "current_assets/short_term_liabilities": current_assets / current_liabilities,
+            "total_liabilities/total_assets": total_liabilities / total_assets,
+            "net_profit/total_operating_revenue": net_income / revenue,
+            "net_profit/total_assets": net_income / total_assets,
+            # The dashboard has Interest_Expense; training uses financial_costs.
+            # This proxy is valid only if those fields represent the same cost measure.
+            "ebit/financial_costs": ebit / interest_expense,
+            "ebit/total_assets": ebit / total_assets,
+            "working_capital/total_assets": (current_assets - current_liabilities) / total_assets,
+        }
+
+        normalized_values = []
+        for feature in trained_features:
+            key = feature.strip().lower()
+            if key not in feature_values:
+                return None, f"The saved model expects an unsupported feature: {feature}"
+            value = feature_values[key]
+            if not np.isfinite(value):
+                return None, f"Feature {feature} could not be calculated."
+            normalized_values.append(value)
+
+        X_live = np.asarray([normalized_values], dtype=np.float32)
+        probability = float(model.predict_proba(X_live)[0][1])
+
+        # Use the threshold selected during validation and saved with the model.
+        # Fall back to 0.50 only for older model files without this setting.
+        decision_threshold = float(saved.get("decision_threshold", 0.50))
+        predicted_class = int(probability >= decision_threshold)
+
+        return {
+            "predicted_class": predicted_class,
+            "score": probability,
+            "decision_threshold": decision_threshold,
+            "selected_model": saved.get("selected_model", "Saved ML model"),
+            "features": dict(zip(trained_features, normalized_values)),
+        }, None
+    except Exception as exc:
+        return None, f"Model prediction could not be calculated: {exc}"
+
+st.set_page_config(
+    page_title="AI Bankruptcy Early Warning System",
+    page_icon="🚨",
+    layout="wide",
+)
+
+
+st.title("🚨 AI Bankruptcy Early Warning System")
+st.caption("Company financial distress screening and early-warning dashboard")
+
+st.warning(
+    "Educational prototype only. This system flags financial warning indicators; "
+    "it does not establish that a company will go bankrupt. Do not use it alone "
+    "for lending, investment, audit, insolvency, or legal decisions."
+)
+
+REQUIRED_COLUMNS = [
+    "Year", "Revenue", "EBIT", "Net_Income", "Total_Assets",
+    "Current_Assets", "Current_Liabilities", "Total_Liabilities",
+    "Total_Equity", "Retained_Earnings", "Operating_Cash_Flow",
+    "Interest_Expense",
+]
+
+NUMERIC_COLUMNS = [c for c in REQUIRED_COLUMNS if c != "Year"]
+
+
+def _decode_text(raw_bytes):
+    """Decode common text encodings without silently dropping characters."""
+    for encoding in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("Could not decode this text file. Save it as UTF-8 and try again.")
+
+
+def _rows_to_records(rows):
+    """Convert a 2D row array (first row = column headers) to dictionaries."""
+    rows = [list(row) for row in rows if row and any(v is not None and str(v).strip() for v in row)]
+    if len(rows) < 2:
+        return []
+    headers = [str(value).strip() if value is not None else "" for value in rows[0]]
+    records = []
+    for row in rows[1:]:
+        record = {}
+        for index, header in enumerate(headers):
+            if header:
+                record[header] = row[index] if index < len(row) else None
+        if any(value is not None and str(value).strip() for value in record.values()):
+            records.append(record)
+    return records
+
+
+def _parse_delimited_text(text):
+    """Parse CSV/TSV/semicolon/pipe-delimited text from TXT, PDF or DOCX."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return []
+
+    sample = "\n".join(lines[:20])
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+        rows = list(csv.reader(io.StringIO(text), dialect))
+        parsed = _rows_to_records(rows)
+        if parsed:
+            return parsed
+    except csv.Error:
+        pass
+
+    # PDF/DOCX text extraction often leaves aligned columns separated by spaces.
+    whitespace_rows = []
+    for line in lines:
+        parts = re.split(r"\s{2,}", line.strip())
+        if len(parts) >= 2:
+            whitespace_rows.append(parts)
+    return _rows_to_records(whitespace_rows)
+
+
+def read_csv_bytes(raw_bytes):
+    text = _decode_text(raw_bytes)
+    reader = csv.DictReader(io.StringIO(text))
+    return list(reader)
+
+
+def read_xlsx_bytes(raw_bytes):
+    workbook = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+    try:
+        sheet = workbook.active
+        return _rows_to_records(sheet.iter_rows(values_only=True))
+    finally:
+        workbook.close()
+
+
+def read_xls_bytes(raw_bytes):
+    try:
+        import xlrd
+    except ImportError as exc:
+        raise ValueError("For legacy .xls files, install the reader with: python -m pip install xlrd") from exc
+    workbook = xlrd.open_workbook(file_contents=raw_bytes)
+    sheet = workbook.sheet_by_index(0)
+    rows = [[sheet.cell_value(r, c) for c in range(sheet.ncols)] for r in range(sheet.nrows)]
+    return _rows_to_records(rows)
+
+
+def read_json_bytes(raw_bytes):
+    data = json.loads(_decode_text(raw_bytes))
+    if isinstance(data, dict):
+        # Common wrapper names used for exported financial datasets.
+        for key in ("records", "data", "financials", "financial_data", "annual_data", "years"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+        else:
+            # A single financial-year record may be stored as one JSON object.
+            data = [data]
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise ValueError("JSON must contain a list of financial-year objects, or one financial-year object.")
+    return data
+
+
+def read_xml_bytes(raw_bytes):
+    root = ET.fromstring(raw_bytes)
+
+    # Look for repeated row elements, e.g. <row><Year>...</Year>...</row>.
+    best_rows = []
+    for parent in root.iter():
+        children = list(parent)
+        row_nodes = [node for node in children if list(node)]
+        if len(row_nodes) > len(best_rows):
+            best_rows = row_nodes
+
+    if best_rows:
+        records = []
+        for node in best_rows:
+            record = {}
+            for child in list(node):
+                record[child.tag.split("}")[-1]] = child.text.strip() if child.text else ""
+            if record:
+                records.append(record)
+        return records
+
+    # Also accept a single record whose direct children are its fields.
+    single = {child.tag.split("}")[-1]: (child.text.strip() if child.text else "") for child in list(root)}
+    return [single] if single else []
+
+
+def read_docx_bytes(raw_bytes):
+    try:
+        from docx import Document
+    except ImportError as exc:
+        raise ValueError("For Word .docx files, install: python -m pip install python-docx") from exc
+
+    document = Document(io.BytesIO(raw_bytes))
+    # Financial statements are best imported as a Word table with headers in row 1.
+    for table in document.tables:
+        rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+        records = _rows_to_records(rows)
+        if records:
+            return records
+
+    paragraph_text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    records = _parse_delimited_text(paragraph_text)
+    if not records:
+        raise ValueError("No readable financial table found in the DOCX. Put the data in a table with column headers in the first row.")
+    return records
+
+
+def read_pdf_bytes(raw_bytes):
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise ValueError("For PDF files, install the reader with: python -m pip install pdfplumber") from exc
+
+    table_records = []
+    extracted_text = []
+    with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+        for page in pdf.pages:
+            extracted_text.append(page.extract_text() or "")
+            for table in (page.extract_tables() or []):
+                records = _rows_to_records(table)
+                if records:
+                    table_records.extend(records)
+
+    if table_records:
+        return table_records
+
+    # Fallback for text-based PDFs where columns are delimited in extracted text.
+    records = _parse_delimited_text("\n".join(extracted_text))
+    if not records:
+        raise ValueError("No readable financial table found in this PDF. Scanned/image-only PDFs are not supported; use a text-based PDF or CSV/Excel.")
+    return records
+
+
+def read_txt_bytes(raw_bytes):
+    records = _parse_delimited_text(_decode_text(raw_bytes))
+    if not records:
+        raise ValueError("TXT must contain a delimited table (CSV, tab, semicolon or pipe) with column headers in the first row.")
+    return records
+
+
+def parse_uploaded_file(file_name, raw_bytes):
+    extension = Path(file_name).suffix.lower()
+    readers = {
+        ".csv": read_csv_bytes,
+        ".xlsx": read_xlsx_bytes,
+        ".xls": read_xls_bytes,
+        ".json": read_json_bytes,
+        ".xml": read_xml_bytes,
+        ".docx": read_docx_bytes,
+        ".pdf": read_pdf_bytes,
+        ".txt": read_txt_bytes,
+    }
+    if extension not in readers:
+        raise ValueError(f"Unsupported file type: {extension or 'unknown'}")
+    return readers[extension](raw_bytes)
+
+
+def normalize_records(records):
+    if not records:
+        raise ValueError("The file contains no data rows.")
+    missing = [c for c in REQUIRED_COLUMNS if c not in records[0]]
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(missing))
+
+    clean = []
+    for line_no, record in enumerate(records, start=2):
+        item = {}
+        try:
+            item["Year"] = int(float(str(record["Year"]).replace(",", "").strip()))
+            for col in NUMERIC_COLUMNS:
+                value = record[col]
+                if value is None or str(value).strip() == "":
+                    raise ValueError(f"Blank value in {col}")
+                item[col] = float(str(value).replace(",", "").replace("₹", "").strip())
+        except Exception as exc:
+            raise ValueError(f"Invalid value on data row {line_no}: {exc}") from exc
+
+        if item["Total_Assets"] <= 0:
+            raise ValueError(f"Total_Assets must be greater than zero (row {line_no}).")
+        if item["Revenue"] < 0 or item["Current_Assets"] < 0 or item["Current_Liabilities"] < 0:
+            raise ValueError(f"Revenue and current asset/liability values cannot be negative (row {line_no}).")
+        clean.append(item)
+
+    clean.sort(key=lambda x: x["Year"])
+    years = [r["Year"] for r in clean]
+    if len(years) != len(set(years)):
+        raise ValueError("Duplicate financial years found. Keep one annual record per year.")
+    if len(clean) < 3:
+        raise ValueError("Please provide at least 3 years of annual financial data.")
+    return clean
+
+
+def load_sample():
+    with SAMPLE_CSV.open("r", encoding="utf-8-sig", newline="") as f:
+        return normalize_records(list(csv.DictReader(f)))
+
+
+with st.sidebar:
+    st.header("Company data")
+    company_name = st.text_input("Company name", value="Sample Manufacturing Ltd.")
+    uploaded = st.file_uploader(
+        "Upload financial data",
+        type=["csv", "xlsx", "xls", "pdf", "docx", "json", "xml", "txt"],
+        help="Accepted: CSV, Excel XLS/XLSX, PDF, Word DOCX, JSON, XML and TXT.",
+    )
+    st.caption("Supported formats: CSV, XLSX, XLS, PDF, DOCX, JSON, XML and TXT.")
+    st.caption("PDF/DOCX must contain selectable text or a table; scanned image-only PDFs are not supported. JSON/XML/TXT must contain structured tabular data.")
+    st.caption("Use one currency consistently. Enter numeric values without currency symbols.")
+    st.markdown("---")
+    st.markdown("**Required columns**")
+    st.code(", ".join(REQUIRED_COLUMNS), language="text")
+    st.caption("Every uploaded file must provide these exact column names and at least 3 annual rows.")
+    st.markdown("**Need a template?**")
+    st.download_button(
+        "Download CSV template",
+        SAMPLE_CSV.read_bytes(),
+        file_name="company_financial_data_template.csv",
+        mime="text/csv",
+    )
+
+try:
+    if uploaded is None:
+        records = load_sample()
+        st.info("Showing the included sample company data. Upload your own financial data from the sidebar to analyse another company.")
+    else:
+        raw = uploaded.getvalue()
+        parsed = parse_uploaded_file(uploaded.name, raw)
+        records = normalize_records(parsed)
+except Exception as exc:
+    st.error(f"Could not load financial data: {exc}")
+    st.stop()
+
+metrics_rows = add_financial_metrics(records)
+risk_rows = assess_all_years(metrics_rows)
+latest = risk_rows[-1]
+try:
+    altman_result = calculate_altman_z_score(latest)
+except (ValueError, KeyError, TypeError, ZeroDivisionError) as e:
+    altman_result = None
+    st.warning(f"Altman Z-Score unavailable: {e}")
+latest_level = risk_band(latest["risk_points"])
+
+st.subheader(f"Financial distress overview — {company_name or 'Company'}")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Latest warning score", f'{latest["risk_points"]}/100')
+c2.metric("Risk category", latest_level)
+c3.metric("Latest net income", f'₹{latest["Net_Income"]:,.0f}')
+c4.metric("Latest reporting year", str(latest["Year"]))
+st.divider()
+st.subheader("AI model — next-year insolvency screening")
+ml_prediction, ml_error = predict_next_year_bankruptcy(records[-1])
+if ml_prediction is not None:
+    score_pct = ml_prediction["score"] * 100
+    result_col1, result_col2, result_col3, result_col4 = st.columns(4)
+    result_col1.metric("Model output", "Insolvency flagged" if ml_prediction["predicted_class"] == 1 else "No insolvency flag")
+    result_col2.metric("Model score", f"{score_pct:.1f}%")
+    result_col3.metric("Decision threshold", f'{ml_prediction["decision_threshold"]:.2f}')
+    result_col4.metric("Prediction horizon", "Next 1 year")
+    if ml_prediction["predicted_class"] == 1:
+        st.error("The model classified this financial year as positive for next-year insolvency risk. This is a screening signal, not a confirmed outcome.")
+    else:
+        st.success("The model did not classify this financial year as positive for next-year insolvency risk. This does not guarantee safety.")
+    st.caption("The score is the model's estimated next-year insolvency score. Sigmoid calibration was fitted during training, but this score has not been independently validated as a real-world bankruptcy probability. The model was trained on a separate global dataset; results depend on matching definitions and data quality.")
+    st.caption(f'The saved validation-selected decision threshold is {ml_prediction["decision_threshold"]:.2f}. A score at or above this threshold is flagged. This threshold is specific to the training/validation setup and may produce false alarms.')
+    st.caption("Feature compatibility warning: the training dataset uses 'financial_costs', while this dashboard supplies 'Interest_Expense' as its proxy for that ratio. Confirm these represent the same accounting measure before relying on the output.")
+else:
+    st.warning(ml_error or "AI prediction is unavailable.")
+
+st.subheader("Altman Z-Score Bankruptcy Assessment")
+
+if altman_result is not None:
+    st.metric(
+        "Altman Z-Score",
+        altman_result["Z_Score"]
+    )
+
+    st.info(
+        f"Risk Classification: {altman_result['Category']}"
+    )
+
+    st.write("Altman Model Components:")
+    st.write("Model Components:")
+    component_cols = st.columns(5)
+
+    for col, key in zip(component_cols, ["X1", "X2", "X3", "X4", "X5"]):
+         col.metric(key, f"{altman_result[key]:.3f}")
+else:
+    st.warning("Altman Z-Score could not be calculated.")
+    st.caption("Higher warning score means more rule-based warning indicators were triggered. It is not a probability of bankruptcy.")
+
+st.subheader("1. Financial performance trends")
+years = [r["Year"] for r in risk_rows]
+fig1 = go.Figure()
+fig1.add_trace(go.Scatter(x=years, y=[r["Revenue"] for r in risk_rows], mode="lines+markers", name="Revenue"))
+fig1.add_trace(go.Scatter(x=years, y=[r["Net_Income"] for r in risk_rows], mode="lines+markers", name="Net income"))
+fig1.update_layout(title="Revenue and net income", xaxis_title="Year", yaxis_title="Amount", hovermode="x unified")
+st.plotly_chart(fig1, use_container_width=True)
+
+fig2 = go.Figure()
+fig2.add_trace(go.Scatter(x=years, y=[r["Current_Ratio"] for r in risk_rows], mode="lines+markers", name="Current ratio"))
+fig2.add_trace(go.Scatter(x=years, y=[r["Debt_to_Assets"] for r in risk_rows], mode="lines+markers", name="Debt-to-assets"))
+fig2.update_layout(title="Liquidity and leverage indicators", xaxis_title="Year", yaxis_title="Ratio", hovermode="x unified")
+st.plotly_chart(fig2, use_container_width=True)
+
+st.subheader("2. Latest financial ratios")
+interpretations = get_latest_interpretations(latest)
+ratio_rows = []
+for name, value, meaning in interpretations:
+    ratio_rows.append({"Indicator": name, "Latest value": "N/A" if value is None else f"{value:.3f}", "What it indicates": meaning})
+    
+show_html_table(ratio_rows)
+st.subheader("3. Early-warning findings")
+if latest["warnings"]:
+    for warning in latest["warnings"]:
+        st.error(warning)
+else:
+    st.success("No warning was triggered by the current screening rules. This does not guarantee financial safety.")
+
+st.subheader("4. Machine-learning unusual-year screening")
+feature_names = ["Revenue", "EBIT", "Net_Income", "Current_Ratio", "Debt_to_Assets", "Operating_Cash_Flow", "Interest_Coverage"]
+feature_matrix = []
+for row in risk_rows:
+    vals = []
+    for key in feature_names:
+        value = row.get(key)
+        vals.append(0.0 if value is None or not np.isfinite(value) else float(value))
+    feature_matrix.append(vals)
+
+if len(feature_matrix) >= 5:
+    scaled = StandardScaler().fit_transform(np.asarray(feature_matrix, dtype=float))
+    model = IsolationForest(contamination=0.2, random_state=42)
+    predictions = model.fit_predict(scaled)
+    ml_rows = []
+    for row, pred in zip(risk_rows, predictions):
+        ml_rows.append({
+            "Year": row["Year"],
+            "Rule-based category": risk_band(row["risk_points"]),
+            "Warning score": row["risk_points"],
+            "ML pattern flag": "Unusual — review" if pred == -1 else "Within observed pattern",
+        })
+    show_html_table(ml_rows)
+    st.caption("Isolation Forest identifies years that differ from this company's own historical pattern. It does not classify bankruptcy or prove fraud.")
+else:
+    st.info("At least 5 annual observations are required for the machine-learning unusual-year screen.")
+
+st.subheader("5. Recommended follow-up actions")
+actions = build_recommendations(latest)
+for action in actions:
+    st.write("• " + action)
+
+st.subheader("6. Year-by-year screening results")
+table_rows = []
+for row in risk_rows:
+    table_rows.append({
+        "Year": row["Year"],
+        "Revenue": f'₹{row["Revenue"]:,.0f}',
+        "Net income": f'₹{row["Net_Income"]:,.0f}',
+        "Current ratio": "N/A" if row["Current_Ratio"] is None else f'{row["Current_Ratio"]:.2f}',
+        "Debt / assets": "N/A" if row["Debt_to_Assets"] is None else f'{row["Debt_to_Assets"]:.1%}',
+        "Warning score": row["risk_points"],
+        "Risk category": risk_band(row["risk_points"]),
+    })
+show_html_table(table_rows)
+
+report_buffer = io.StringIO()
+fieldnames = [
+    "Year", "Revenue", "Net_Income", "Current_Ratio", "Debt_to_Assets",
+    "Net_Profit_Margin", "ROA", "Interest_Coverage", "Operating_Cash_Flow",
+    "risk_points", "risk_category", "warnings",
+]
+writer = csv.DictWriter(report_buffer, fieldnames=fieldnames)
+writer.writeheader()
+for row in risk_rows:
+    out = {k: row.get(k) for k in fieldnames if k != "risk_category" and k != "warnings"}
+    out["risk_category"] = risk_band(row["risk_points"])
+    out["warnings"] = " | ".join(row["warnings"])
+    writer.writerow(out)
+
+st.download_button(
+    "Download financial early-warning report (CSV)",
+    report_buffer.getvalue().encode("utf-8"),
+    file_name="bankruptcy_early_warning_report.csv",
+    mime="text/csv",
+)
+
+with st.expander("View raw uploaded data"):
+    show_html_table(records)
+
+st.caption(
+    "Model limitations: warning thresholds are illustrative and not universal. "
+    "The next-year model is an educational prototype and has not been externally validated or calibrated for real-world company decisions. "
+    "Use the output as a prompt for further review by a qualified CA/financial professional."
+)

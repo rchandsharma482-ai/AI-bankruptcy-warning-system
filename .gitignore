@@ -1,5 +1,5 @@
-**/.venv/
-**/__pycache__/
-**/.env
-**/reports/
-**/*backup*
+.venv/
+.env
+__pycache__/
+*.pyc
+*.parquet
